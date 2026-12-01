@@ -2658,7 +2658,59 @@ async def set_qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+async def clip_shorts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not check_user_subscription_active(user.id):
+        await update.message.reply_text("⚠️ Aapka subscription active nahi hai.")
+        return
 
+    if not context.args:
+        await update.message.reply_text(
+            "✂️ **Usage:** `/clip https://youtube.com/watch?v=...`",
+            parse_mode="Markdown",
+        )
+        return
+
+    url = context.args[0].strip()
+    client = get_db()
+    try:
+        res_ch = client.execute(
+            """
+            SELECT channel_info FROM connected_channels
+            WHERE user_id = ? AND platform = 'YouTube'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (user.id,),
+        )
+        rows = extract_rows(res_ch)
+    finally:
+        client.close()
+
+    if not rows:
+        await update.message.reply_text("⚠️ Pehle YouTube channel connect karein.")
+        return
+
+    ch_name = rows[0][0]
+    status_msg = await update.message.reply_text(
+        f"✂️ **{ch_name}** ke liye `30–40s` Shorts clip cut aur upload ho raha hai...",
+        parse_mode="Markdown",
+    )
+
+    try:
+        vid_id, title_out, sec_len = await asyncio.to_thread(
+            download_clip_and_upload_shorts, url, user.id, ch_name, 35
+        )
+        await status_msg.edit_text(
+            f"✅ **Shorts Clip ({sec_len}s) Uploaded!**\n\n"
+            f"📺 Channel: **{ch_name}**\n"
+            f"🎬 Title: `{title_out}`\n"
+            f"🔗 Video ID: `{vid_id}`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Clip Upload Failed: `{e}`", parse_mode="Markdown")
+        
+    
 async def handle_approval_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -2750,6 +2802,62 @@ async def handle_approval_callback(
 # 🎬 VIDEO GENERATION & SCHEDULER
 # ---------------------------------------------------------
 
+def create_shorts_clip_35s(input_path: str, output_path: str, start_sec: int = 10, duration_sec: int = 35):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is not installed in this environment.")
+
+    probe_cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        input_path,
+    ]
+    total_dur = 0.0
+    try:
+        res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=15)
+        total_dur = float((res.stdout or "0").strip())
+    except Exception:
+        total_dur = 0.0
+
+    safe_start = start_sec if (total_dur <= 0 or total_dur > start_sec + 15) else 0
+    clip_len = min(duration_sec, max(10, int(total_dur - safe_start))) if total_dur > 0 else duration_sec
+    clip_len = max(30, min(40, clip_len)) if (total_dur == 0 or total_dur >= 30) else max(1, int(total_dur))
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        str(safe_start),
+        "-i",
+        input_path,
+        "-t",
+        str(clip_len),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        raise RuntimeError(f"ffmpeg clip failed: {proc.stderr[-300:]}")
+    return output_path, clip_len
+        
 def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: str):
     import shutil
     import yt_dlp
@@ -2835,7 +2943,90 @@ def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: st
                 os.remove(downloaded_file)
             except Exception:
                 pass
-                
+
+def download_clip_and_upload_shorts(url: str, user_id: int, channel_name: str, clip_sec: int = 35):
+    import shutil
+    import yt_dlp
+
+    os.makedirs("downloads", exist_ok=True)
+    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    raw_tmpl = f"downloads/raw_clip_{user_id}_{timestamp}.%(ext)s"
+    clipped_file = f"downloads/shorts_35s_{user_id}_{timestamp}.mp4"
+    downloaded_file = None
+    video_title = f"Shorts Clip - {channel_name}"
+
+    try:
+        ydl_opts = {
+            "format": "best[ext=mp4]/best",
+            "outtmpl": raw_tmpl,
+            "noplaylist": True,
+            "quiet": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info:
+                raw_title = info.get("title") or video_title
+                video_title = f"{raw_title[:70]} #shorts"
+                downloaded_file = ydl.prepare_filename(info)
+
+        if not downloaded_file or not os.path.exists(downloaded_file):
+            for fname in os.listdir("downloads"):
+                if fname.startswith(f"raw_clip_{user_id}_{timestamp}"):
+                    downloaded_file = os.path.join("downloads", fname)
+                    break
+
+        if not downloaded_file or not os.path.exists(downloaded_file):
+            raise FileNotFoundError("Source video file could not be downloaded.")
+
+        if shutil.which("ffmpeg"):
+            _, actual_len = create_shorts_clip_35s(
+                downloaded_file, clipped_file, start_sec=10, duration_sec=clip_sec
+            )
+            upload_path = clipped_file
+        else:
+            upload_path = downloaded_file
+            actual_len = clip_sec
+
+        token_file = f"token_{user_id}.json"
+        if not os.path.exists(token_file):
+            raise FileNotFoundError(
+                f"OAuth token ({token_file}) missing. Please reconnect YouTube."
+            )
+
+        creds = Credentials.from_authorized_user_file(token_file, YOUTUBE_SCOPES)
+        youtube = build("youtube", "v3", credentials=creds)
+
+        body = {
+            "snippet": {
+                "title": video_title,
+                "description": (
+                    f"{actual_len}s Shorts clip from long video.\n"
+                    f"Source: {url}\n\n#shorts #clips #blinkeyes"
+                ),
+                "tags": ["shorts", "clips", "autopost", "blinkeyes"],
+                "categoryId": "22",
+            },
+            "status": {"privacyStatus": "public"},
+        }
+
+        media = MediaFileUpload(upload_path, chunksize=-1, resumable=True)
+        upload_req = youtube.videos().insert(
+            part=",".join(body.keys()), body=body, media_body=media
+        )
+
+        response = None
+        while response is None:
+            _, response = upload_req.next_chunk()
+
+        return response.get("id"), video_title, actual_len
+    finally:
+        for path in (downloaded_file, clipped_file):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                    
 async def generate_and_upload_ai_video(bot, user_id: int, channel_name: str, niche: str):
     if not check_user_subscription_active(user_id):
         return
@@ -3475,7 +3666,8 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("setqr", set_qr_command))
-
+    app.add_handler(CommandHandler("clip", clip_shorts_command))
+    
     app.add_handler(CallbackQueryHandler(start, pattern="^back_home$"))
     app.add_handler(
         CallbackQueryHandler(profile_callback, pattern="^menu_profile$")

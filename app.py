@@ -2930,7 +2930,6 @@ def _get_media_duration_sec(file_path: str) -> float:
     except Exception:
         return 0.0
 
-
 def download_and_upload_link_to_youtube(
     url: str, user_id: int, channel_name: str
 ):
@@ -2941,47 +2940,66 @@ def download_and_upload_link_to_youtube(
     has_ffmpeg = shutil.which("ffmpeg") is not None
     cookie_path = _prepare_ytdlp_cookiefile()
 
-    if has_ffmpeg:
-        ydl_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
-            "outtmpl": out_tmpl,
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-        }
-    else:
-        ydl_opts = {
-            "format": "best[ext=mp4]/best",
-            "outtmpl": out_tmpl,
-            "noplaylist": True,
-            "quiet": True,
-        }
-
-    if cookie_path:
-        ydl_opts["cookiefile"] = cookie_path
+    format_candidates = (
+        [
+            "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b/best",
+            "bestvideo+bestaudio/best",
+            "best",
+        ]
+        if has_ffmpeg
+        else [
+            "b[ext=mp4]/b/best",
+            "best",
+        ]
+    )
 
     downloaded_file = None
     video_title = f"Auto Post - {channel_name}"
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info:
-                raw_title = info.get("title") or video_title
-                video_title = f"{raw_title[:80]} #shorts"
-                downloaded_file = ydl.prepare_filename(info)
+        info = None
+        last_err = None
+        for fmt in format_candidates:
+            ydl_opts = {
+                "format": fmt,
+                "outtmpl": out_tmpl,
+                "noplaylist": True,
+                "quiet": True,
+                "nocheckcertificate": True,
+            }
+            if has_ffmpeg:
+                ydl_opts["merge_output_format"] = "mp4"
+            if cookie_path:
+                ydl_opts["cookiefile"] = cookie_path
 
-        merged_mp4 = f"downloads/link_video_{user_id}_{timestamp}.mp4"
-        if has_ffmpeg and os.path.exists(merged_mp4):
-            downloaded_file = merged_mp4
-        elif not downloaded_file or not os.path.exists(downloaded_file):
-            for fname in os.listdir("downloads"):
-                if fname.startswith(f"link_video_{user_id}_{timestamp}"):
-                    downloaded_file = os.path.join("downloads", fname)
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if info:
+                        raw_title = info.get("title") or video_title
+                        video_title = f"{raw_title[:80]} #shorts"
+                        downloaded_file = ydl.prepare_filename(info)
+
+                merged_mp4 = f"downloads/link_video_{user_id}_{timestamp}.mp4"
+                if has_ffmpeg and os.path.exists(merged_mp4):
+                    downloaded_file = merged_mp4
+                elif not downloaded_file or not os.path.exists(downloaded_file):
+                    for fname in os.listdir("downloads"):
+                        if fname.startswith(f"link_video_{user_id}_{timestamp}"):
+                            downloaded_file = os.path.join("downloads", fname)
+                            break
+
+                if downloaded_file and os.path.exists(downloaded_file):
+                    last_err = None
                     break
+            except Exception as e:
+                last_err = e
+                continue
 
         if not downloaded_file or not os.path.exists(downloaded_file):
-            raise FileNotFoundError("Downloaded video file not found.")
+            raise RuntimeError(
+                f"Video download failed across formats: {last_err or 'No file found'}"
+            )
 
         token_file = f"token_{user_id}.json"
         if not os.path.exists(token_file):
@@ -3021,6 +3039,7 @@ def download_and_upload_link_to_youtube(
                 os.remove(downloaded_file)
             except Exception:
                 pass
+                    
 
 
 def download_clip_and_upload_shorts(

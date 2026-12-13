@@ -11,6 +11,7 @@ import tempfile
 import threading
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
@@ -346,6 +347,23 @@ def init_tables():
         ]
         for q in queries:
             client.execute(q)
+
+        default_prices = [
+            ("silver_99", 99.0),
+            ("silver_499", 499.0),
+            ("gold_249", 249.0),
+            ("gold_1299", 1299.0),
+            ("platinum_399", 399.0),
+            ("platinum_2199", 2199.0),
+        ]
+        for p_key, p_val in default_prices:
+            client.execute(
+                """
+                INSERT OR IGNORE INTO subscription_prices (plan_key, price)
+                VALUES (?, ?)
+                """,
+                (p_key, p_val),
+            )
     finally:
         client.close()
 
@@ -997,17 +1015,18 @@ async def handle_text_messages(
         )
         return
 
-    # 3. User applying coupon
+    # 3. User applying coupon (case-insensitive)
     if context.user_data.get("waiting_for_coupon"):
         context.user_data["waiting_for_coupon"] = False
+        normalized_code = text_content.strip().upper()
         client = get_db()
         try:
             res = client.execute(
                 (
                     "SELECT plan_name, discount_type, discount_value FROM"
-                    " gift_codes WHERE code = ?"
+                    " gift_codes WHERE UPPER(code) = ?"
                 ),
-                (text_content,),
+                (normalized_code,),
             )
             rows = extract_rows(res)
         finally:
@@ -1016,7 +1035,7 @@ async def handle_text_messages(
         if rows:
             g_plan, d_type, d_val = rows[0]
             context.user_data["applied_coupon"] = (
-                text_content,
+                normalized_code,
                 g_plan,
                 d_type,
                 d_val,
@@ -1528,7 +1547,7 @@ async def channel_management_callback(
     query = update.callback_query
     await query.answer()
     user = update.effective_user
-    platform_db = "Instagram" if "ig" in query.data else "YouTube"
+    platform_db = "Instagram" if query.data == "ig_manage" else "YouTube"
 
     client = get_db()
     try:
@@ -2930,16 +2949,11 @@ def _get_media_duration_sec(file_path: str) -> float:
     except Exception:
         return 0.0
 
-def download_and_upload_link_to_youtube(
-    url: str, user_id: int, channel_name: str
+
+def _download_with_format_fallback(
+    url: str, out_tmpl: str, prefix: str, has_ffmpeg: bool
 ):
-    os.makedirs("downloads", exist_ok=True)
-    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
-    out_tmpl = f"downloads/link_video_{user_id}_{timestamp}.%(ext)s"
-
-    has_ffmpeg = shutil.which("ffmpeg") is not None
     cookie_path = _prepare_ytdlp_cookiefile()
-
     format_candidates = (
         [
             "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b/best",
@@ -2953,12 +2967,11 @@ def download_and_upload_link_to_youtube(
         ]
     )
 
+    info = None
+    last_err = None
     downloaded_file = None
-    video_title = f"Auto Post - {channel_name}"
 
     try:
-        info = None
-        last_err = None
         for fmt in format_candidates:
             ydl_opts = {
                 "format": fmt,
@@ -2975,31 +2988,53 @@ def download_and_upload_link_to_youtube(
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
-                    if info:
-                        raw_title = info.get("title") or video_title
-                        video_title = f"{raw_title[:80]} #shorts"
-                        downloaded_file = ydl.prepare_filename(info)
+                    downloaded_file = (
+                        ydl.prepare_filename(info) if info else None
+                    )
 
-                merged_mp4 = f"downloads/link_video_{user_id}_{timestamp}.mp4"
+                merged_mp4 = f"{prefix}.mp4"
                 if has_ffmpeg and os.path.exists(merged_mp4):
                     downloaded_file = merged_mp4
                 elif not downloaded_file or not os.path.exists(downloaded_file):
-                    for fname in os.listdir("downloads"):
-                        if fname.startswith(f"link_video_{user_id}_{timestamp}"):
-                            downloaded_file = os.path.join("downloads", fname)
+                    base_dir = os.path.dirname(out_tmpl) or "."
+                    base_name = os.path.basename(prefix)
+                    for fname in os.listdir(base_dir):
+                        if fname.startswith(base_name):
+                            downloaded_file = os.path.join(base_dir, fname)
                             break
 
                 if downloaded_file and os.path.exists(downloaded_file):
-                    last_err = None
-                    break
+                    return downloaded_file, info
             except Exception as e:
                 last_err = e
                 continue
 
-        if not downloaded_file or not os.path.exists(downloaded_file):
-            raise RuntimeError(
-                f"Video download failed across formats: {last_err or 'No file found'}"
-            )
+        raise RuntimeError(
+            f"Video download failed across formats: {last_err or 'No file found'}"
+        )
+    finally:
+        _cleanup_cookiefile(cookie_path)
+
+
+def download_and_upload_link_to_youtube(
+    url: str, user_id: int, channel_name: str
+):
+    os.makedirs("downloads", exist_ok=True)
+    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    prefix = f"downloads/link_video_{user_id}_{timestamp}"
+    out_tmpl = f"{prefix}.%(ext)s"
+
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    downloaded_file = None
+    video_title = f"Auto Post - {channel_name}"
+
+    try:
+        downloaded_file, info = _download_with_format_fallback(
+            url, out_tmpl, prefix, has_ffmpeg
+        )
+        if info:
+            raw_title = info.get("title") or video_title
+            video_title = f"{raw_title[:80]} #shorts"
 
         token_file = f"token_{user_id}.json"
         if not os.path.exists(token_file):
@@ -3033,13 +3068,11 @@ def download_and_upload_link_to_youtube(
 
         return response.get("id"), video_title
     finally:
-        _cleanup_cookiefile(cookie_path)
         if downloaded_file and os.path.exists(downloaded_file):
             try:
                 os.remove(downloaded_file)
             except Exception:
                 pass
-                    
 
 
 def download_clip_and_upload_shorts(
@@ -3047,39 +3080,22 @@ def download_clip_and_upload_shorts(
 ):
     os.makedirs("downloads", exist_ok=True)
     timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
-    raw_tmpl = f"downloads/raw_clip_{user_id}_{timestamp}.%(ext)s"
+    prefix = f"downloads/raw_clip_{user_id}_{timestamp}"
+    raw_tmpl = f"{prefix}.%(ext)s"
     clipped_file = f"downloads/shorts_35s_{user_id}_{timestamp}.mp4"
     downloaded_file = None
     video_title = f"Shorts Clip - {channel_name}"
-    cookie_path = _prepare_ytdlp_cookiefile()
+    has_ffmpeg = shutil.which("ffmpeg") is not None
 
     try:
-        ydl_opts = {
-            "format": "best[ext=mp4]/best",
-            "outtmpl": raw_tmpl,
-            "noplaylist": True,
-            "quiet": True,
-        }
-        if cookie_path:
-            ydl_opts["cookiefile"] = cookie_path
+        downloaded_file, info = _download_with_format_fallback(
+            url, raw_tmpl, prefix, has_ffmpeg
+        )
+        if info:
+            raw_title = info.get("title") or video_title
+            video_title = f"{raw_title[:70]} #shorts"
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info:
-                raw_title = info.get("title") or video_title
-                video_title = f"{raw_title[:70]} #shorts"
-                downloaded_file = ydl.prepare_filename(info)
-
-        if not downloaded_file or not os.path.exists(downloaded_file):
-            for fname in os.listdir("downloads"):
-                if fname.startswith(f"raw_clip_{user_id}_{timestamp}"):
-                    downloaded_file = os.path.join("downloads", fname)
-                    break
-
-        if not downloaded_file or not os.path.exists(downloaded_file):
-            raise FileNotFoundError("Source video file could not be downloaded.")
-
-        if shutil.which("ffmpeg"):
+        if has_ffmpeg:
             _, actual_len = create_shorts_clip_35s(
                 downloaded_file, clipped_file, start_sec=10, duration_sec=clip_sec
             )
@@ -3121,13 +3137,99 @@ def download_clip_and_upload_shorts(
 
         return response.get("id"), video_title, actual_len
     finally:
-        _cleanup_cookiefile(cookie_path)
         for path in (downloaded_file, clipped_file):
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
                 except Exception:
                     pass
+
+
+def _render_ai_reel_sync(
+    full_script: str,
+    hook_type: str,
+    niche: str,
+    audio_filename: str,
+    video_filename: str,
+):
+    tts = gTTS(text=full_script, lang="en", slow=False)
+    tts.save(audio_filename)
+
+    audio_clip = AudioFileClip(audio_filename)
+    video_duration = max(16.0, min(20.0, audio_clip.duration + 3.0))
+
+    bg_clip = ColorClip(
+        size=(720, 1280), color=(5, 8, 15), duration=video_duration
+    )
+    header_card = ColorClip(
+        size=(640, 140), color=(18, 24, 38), duration=video_duration
+    ).with_position(("center", 100))
+    content_card = ColorClip(
+        size=(640, 600), color=(12, 16, 26), duration=video_duration
+    ).with_position(("center", 280))
+    footer_card = ColorClip(
+        size=(640, 100), color=(18, 24, 38), duration=video_duration
+    ).with_position(("center", 920))
+
+    clips = [bg_clip, header_card, content_card, footer_card]
+    try:
+        title_txt = (
+            TextClip(
+                text="✨ KLING AI CINEMATIC",
+                font_size=32,
+                color="gold",
+                size=(600, 50),
+            )
+            .with_duration(video_duration)
+            .with_position(("center", 115))
+        )
+        niche_txt = (
+            TextClip(
+                text=f"Niche: {niche} | AI Model: v2.5",
+                font_size=24,
+                color="deepskyblue",
+                size=(600, 50),
+            )
+            .with_duration(video_duration)
+            .with_position(("center", 170))
+        )
+        script_txt = (
+            TextClip(
+                text=f'"{full_script}"',
+                font_size=36,
+                color="white",
+                size=(600, 550),
+            )
+            .with_duration(video_duration)
+            .with_position(("center", 310))
+        )
+        footer_txt = (
+            TextClip(
+                text=f"🔥 VIRAL HOOK: {hook_type.upper()}",
+                font_size=24,
+                color="springgreen",
+                size=(600, 70),
+            )
+            .with_duration(video_duration)
+            .with_position(("center", 935))
+        )
+        clips.extend([title_txt, niche_txt, script_txt, footer_txt])
+    except Exception as txt_err:
+        logging.warning(
+            f"TextClip skipped (missing font/imagemagick): {txt_err}"
+        )
+
+    video = CompositeVideoClip(clips).with_audio(audio_clip)
+    video.write_videofile(
+        video_filename,
+        fps=30,
+        codec="libx264",
+        audio_codec="aac",
+        logger=None,
+    )
+
+    audio_clip.close()
+    video.close()
 
 
 async def generate_and_upload_ai_video(
@@ -3147,84 +3249,14 @@ async def generate_and_upload_ai_video(
         )
         video_title, video_tags = generate_title_and_tags(niche, full_script)
 
-        tts = gTTS(text=full_script, lang="en", slow=False)
-        tts.save(audio_filename)
-
-        audio_clip = AudioFileClip(audio_filename)
-        video_duration = max(16.0, min(20.0, audio_clip.duration + 3.0))
-
-        bg_clip = ColorClip(
-            size=(720, 1280), color=(5, 8, 15), duration=video_duration
-        )
-        header_card = ColorClip(
-            size=(640, 140), color=(18, 24, 38), duration=video_duration
-        ).with_position(("center", 100))
-        content_card = ColorClip(
-            size=(640, 600), color=(12, 16, 26), duration=video_duration
-        ).with_position(("center", 280))
-        footer_card = ColorClip(
-            size=(640, 100), color=(18, 24, 38), duration=video_duration
-        ).with_position(("center", 920))
-
-        clips = [bg_clip, header_card, content_card, footer_card]
-        try:
-            title_txt = (
-                TextClip(
-                    text="✨ KLING AI CINEMATIC",
-                    font_size=32,
-                    color="gold",
-                    size=(600, 50),
-                )
-                .with_duration(video_duration)
-                .with_position(("center", 115))
-            )
-            niche_txt = (
-                TextClip(
-                    text=f"Niche: {niche} | AI Model: v2.5",
-                    font_size=24,
-                    color="deepskyblue",
-                    size=(600, 50),
-                )
-                .with_duration(video_duration)
-                .with_position(("center", 170))
-            )
-            script_txt = (
-                TextClip(
-                    text=f'"{full_script}"',
-                    font_size=36,
-                    color="white",
-                    size=(600, 550),
-                )
-                .with_duration(video_duration)
-                .with_position(("center", 310))
-            )
-            footer_txt = (
-                TextClip(
-                    text=f"🔥 VIRAL HOOK: {hook_type.upper()}",
-                    font_size=24,
-                    color="springgreen",
-                    size=(600, 70),
-                )
-                .with_duration(video_duration)
-                .with_position(("center", 935))
-            )
-            clips.extend([title_txt, niche_txt, script_txt, footer_txt])
-        except Exception as txt_err:
-            logging.warning(
-                f"TextClip skipped (missing font/imagemagick): {txt_err}"
-            )
-
-        video = CompositeVideoClip(clips).with_audio(audio_clip)
-        video.write_videofile(
+        await asyncio.to_thread(
+            _render_ai_reel_sync,
+            full_script,
+            hook_type,
+            niche,
+            audio_filename,
             video_filename,
-            fps=30,
-            codec="libx264",
-            audio_codec="aac",
-            logger=None,
         )
-
-        audio_clip.close()
-        video.close()
 
         token_file = f"token_{user_id}.json"
         if os.path.exists(token_file):
@@ -3287,13 +3319,13 @@ async def generate_and_upload_bundle_video(
     if not bundle_url or bundle_url == "none":
         return
 
-    import urllib.request
-
     os.makedirs("downloads", exist_ok=True)
     timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
-    out_tmpl = f"downloads/bundle_{user_id}_{timestamp}.%(ext)s"
+    prefix = f"downloads/bundle_{user_id}_{timestamp}"
+    out_tmpl = f"{prefix}.%(ext)s"
     clipped_bundle_file = f"downloads/bundle_clip35_{user_id}_{timestamp}.mp4"
     downloaded_file = None
+    has_ffmpeg = shutil.which("ffmpeg") is not None
 
     def extract_gdrive_folder_candidates(folder_url: str):
         match = re.search(r"/folders/([a-zA-Z0-9_-]+)", folder_url)
@@ -3330,47 +3362,6 @@ async def generate_and_upload_bundle_video(
             )
             idx += 1
         return items
-
-    def _download_with_ytdlp(target_url: str):
-        has_ffmpeg = shutil.which("ffmpeg") is not None
-        c_path = _prepare_ytdlp_cookiefile()
-        ydl_opts = (
-            {
-                "format": (
-                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
-                ),
-                "outtmpl": out_tmpl,
-                "merge_output_format": "mp4",
-                "noplaylist": True,
-                "quiet": True,
-            }
-            if has_ffmpeg
-            else {
-                "format": "best[ext=mp4]/best",
-                "outtmpl": out_tmpl,
-                "noplaylist": True,
-                "quiet": True,
-            }
-        )
-        if c_path:
-            ydl_opts["cookiefile"] = c_path
-
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                dl_info = ydl.extract_info(target_url, download=True)
-                prepared = ydl.prepare_filename(dl_info) if dl_info else None
-
-            merged_mp4 = f"downloads/bundle_{user_id}_{timestamp}.mp4"
-            if has_ffmpeg and os.path.exists(merged_mp4):
-                return merged_mp4
-            if prepared and os.path.exists(prepared):
-                return prepared
-            for fname in os.listdir("downloads"):
-                if fname.startswith(f"bundle_{user_id}_{timestamp}"):
-                    return os.path.join("downloads", fname)
-            return None
-        finally:
-            _cleanup_cookiefile(c_path)
 
     def _upload_to_youtube(file_path: str, title: str, description: str):
         token_file = f"token_{user_id}.json"
@@ -3450,13 +3441,15 @@ async def generate_and_upload_bundle_video(
 
             if item_type == "tg_video":
                 tg_file = await bot.get_file(item_val)
-                downloaded_file = (
-                    f"downloads/bundle_{user_id}_{timestamp}.mp4"
-                )
+                downloaded_file = f"{prefix}.mp4"
                 await tg_file.download_to_drive(custom_path=downloaded_file)
             else:
-                downloaded_file = await asyncio.to_thread(
-                    _download_with_ytdlp, item_val
+                downloaded_file, _ = await asyncio.to_thread(
+                    _download_with_format_fallback,
+                    item_val,
+                    out_tmpl,
+                    prefix,
+                    has_ffmpeg,
                 )
 
             if not downloaded_file or not os.path.exists(downloaded_file):
@@ -3468,7 +3461,7 @@ async def generate_and_upload_bundle_video(
             dur_sec = await asyncio.to_thread(
                 _get_media_duration_sec, downloaded_file
             )
-            if dur_sec > 40 and shutil.which("ffmpeg"):
+            if dur_sec > 40 and has_ffmpeg:
                 await asyncio.to_thread(
                     create_shorts_clip_35s,
                     downloaded_file,
@@ -3602,17 +3595,35 @@ async def generate_and_upload_bundle_video(
         target_url, raw_title = next_item
         video_title = f"{str(raw_title)[:80]} #shorts"
 
-        downloaded_file = await asyncio.to_thread(
-            _download_with_ytdlp, target_url
+        downloaded_file, _ = await asyncio.to_thread(
+            _download_with_format_fallback,
+            target_url,
+            out_tmpl,
+            prefix,
+            has_ffmpeg,
         )
         if not downloaded_file or not os.path.exists(downloaded_file):
             raise FileNotFoundError(
                 "Bundle video file could not be downloaded."
             )
 
+        upload_target = downloaded_file
+        dur_sec = await asyncio.to_thread(
+            _get_media_duration_sec, downloaded_file
+        )
+        if dur_sec > 40 and has_ffmpeg:
+            await asyncio.to_thread(
+                create_shorts_clip_35s,
+                downloaded_file,
+                clipped_bundle_file,
+                10,
+                35,
+            )
+            upload_target = clipped_bundle_file
+
         vid_id = await asyncio.to_thread(
             _upload_to_youtube,
-            downloaded_file,
+            upload_target,
             video_title,
             "Uploaded from Video Bundle via Blinkeyes Automation\n\n#shorts",
         )
@@ -3675,7 +3686,14 @@ async def check_and_run_schedules(bot):
             user_id = sched[0]
             active_slots = [
                 str(s).strip()
-                for s in (sched[1], sched[2], sched[3], sched[4], sched[5], sched[6])
+                for s in (
+                    sched[1],
+                    sched[2],
+                    sched[3],
+                    sched[4],
+                    sched[5],
+                    sched[6],
+                )
                 if s and str(s).strip() not in ("", "None")
             ]
 

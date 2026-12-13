@@ -2,7 +2,7 @@ flask
 python-telegram-bot
 libsql-client
 requests
-yt-dlp
+yt-dlp>=2026.12.12
 qrcode
 Pillow
 gTTS

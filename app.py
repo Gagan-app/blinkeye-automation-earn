@@ -4,13 +4,14 @@ import logging
 import os
 import random
 import re
+import shutil
 import string
+import subprocess
+import tempfile
 import threading
-import time
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-IST = ZoneInfo("Asia/Kolkata")
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
 from google.oauth2.credentials import Credentials
@@ -30,6 +31,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+import yt_dlp
 
 from config import (
     ADMIN_ID,
@@ -43,6 +45,8 @@ from config import (
     WEBHOOK_SECRET,
     YOUTUBE_SCOPES,
 )
+
+IST = ZoneInfo("Asia/Kolkata")
 
 # Logging configuration
 logging.basicConfig(
@@ -174,6 +178,33 @@ def generate_title_and_tags(niche: str, script_text: str):
 
 
 # ---------------------------------------------------------
+# 🍪 YT-DLP COOKIE HELPERS
+# ---------------------------------------------------------
+def _prepare_ytdlp_cookiefile():
+    raw_cookies = (os.environ.get("YTDLP_COOKIES_TXT") or "").strip()
+    if not raw_cookies:
+        return None
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".txt",
+        prefix="yt_cookies_",
+        delete=False,
+        encoding="utf-8",
+    )
+    tmp.write(raw_cookies if raw_cookies.endswith("\n") else raw_cookies + "\n")
+    tmp.close()
+    return tmp.name
+
+
+def _cleanup_cookiefile(cookie_path: str | None):
+    if cookie_path and os.path.exists(cookie_path):
+        try:
+            os.remove(cookie_path)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------
 # 🗄️ TURSO DATABASE HELPERS
 # ---------------------------------------------------------
 def _normalize_turso_url(raw_url: str) -> str:
@@ -221,7 +252,7 @@ def init_tables():
                 uploaded_at TEXT
             )
             """,
-                        """
+            """
             CREATE TABLE IF NOT EXISTS bundle_folders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
@@ -376,7 +407,7 @@ def save_payment_config(plan_key: str, upi_id: str, qr_image_file_id=None):
             VALUES (?, ?, ?)
             ON CONFLICT(plan_key) DO UPDATE SET
                 upi_id = excluded.upi_id,
-                qr_image_file_id = COALESCE(excluded.qr_image_file_id, qr_image_file_id)
+                qr_image_file_id = COALESCE(excluded.qr_image_file_id, payment_configs.qr_image_file_id)
             """,
             (plan_key, upi_id, qr_image_file_id),
         )
@@ -431,11 +462,11 @@ def check_user_subscription_active(user_id: int) -> bool:
             "SELECT expire_date FROM subscriptions WHERE user_id = ?", (user_id,)
         )
         rows = extract_rows(res)
-        if not rows:
+        if not rows or not rows[0][0]:
             return False
-        exp_str = rows[0][0]
-        exp_date = datetime.strptime(exp_str, "%Y-%m-%d")
-        return datetime.now() <= exp_date
+        exp_date = datetime.strptime(str(rows[0][0]).strip(), "%Y-%m-%d").date()
+        today_ist = datetime.now(IST).date()
+        return today_ist <= exp_date
     except Exception:
         return False
     finally:
@@ -455,8 +486,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "SELECT user_id FROM subscriptions WHERE user_id = ?", (user.id,)
         )
         if not extract_rows(res):
-            buy_d = datetime.now().strftime("%Y-%m-%d")
-            exp_d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+            now_ist = datetime.now(IST)
+            buy_d = now_ist.strftime("%Y-%m-%d")
+            exp_d = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
             client.execute(
                 """
                 INSERT INTO subscriptions (user_id, plan_name, buy_date, expire_date)
@@ -650,6 +682,8 @@ async def select_plan_callback(
     await query.answer()
 
     parts = query.data.split("_")
+    if len(parts) < 3:
+        return
     plan_type = parts[1]
     duration = parts[2]
     plan_key = f"{plan_type}_{duration}"
@@ -780,7 +814,7 @@ async def submit_utr_prompt(
     await query.answer()
 
     parts = query.data.split("_")
-    plan_key = f"{parts[2]}_{parts[3]}"
+    plan_key = f"{parts[2]}_{parts[3]}" if len(parts) >= 4 else "silver_99"
     context.user_data["pending_plan_key"] = plan_key
     context.user_data["waiting_for_channel"] = False
     context.user_data["waiting_for_auth_code"] = False
@@ -790,6 +824,7 @@ async def submit_utr_prompt(
         " bhej dein (jaise: `213456789012`):",
         parse_mode="Markdown",
     )
+
 
 async def handle_text_messages(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -816,7 +851,7 @@ async def handle_text_messages(
                     user.id,
                     ch_id,
                     text_content[:60],
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
             res_id = client.execute("SELECT last_insert_rowid()")
@@ -846,7 +881,7 @@ async def handle_text_messages(
     if context.user_data.get("waiting_for_bf_rename"):
         context.user_data["waiting_for_bf_rename"] = False
         folder_id = context.user_data.pop("bf_folder_id", None)
-        ch_id = context.user_data.pop("bf_ch_id", None)
+        context.user_data.pop("bf_ch_id", None)
         if not text_content or not folder_id:
             await update.message.reply_text("⚠️ Sahi naya naam bhejein.")
             return
@@ -866,7 +901,7 @@ async def handle_text_messages(
         )
         return
 
-    # 0c. Bulk add video file or video link into bot folder
+    # 0c. Bulk add video file or video link into bot folder (placed before URL auto-post)
     if context.user_data.get("waiting_for_bf_item"):
         folder_id = context.user_data.get("bf_folder_id")
         ch_id = context.user_data.get("bf_ch_id")
@@ -932,7 +967,6 @@ async def handle_text_messages(
         except Exception as e:
             await update.message.reply_text(f"❌ Error sending reply: {e}")
         return
-        
 
     # 2. User sending support message
     if context.user_data.get("waiting_for_support_msg"):
@@ -963,49 +997,6 @@ async def handle_text_messages(
         )
         return
 
-        # 10. Auto Post (Send Link) when user sends a URL
-    if re.match(r"^https?://", text_content, re.IGNORECASE):
-        client = get_db()
-        try:
-            res_ch = client.execute(
-                """
-                SELECT id, channel_info, platform
-                FROM connected_channels
-                WHERE user_id = ? AND platform = 'YouTube' AND active_mode = 'link'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (user.id,),
-            )
-            link_channels = extract_rows(res_ch)
-        finally:
-            client.close()
-
-        if link_channels:
-            _, ch_info, _ = link_channels[0]
-            status_msg = await update.message.reply_text(
-                f"⏳ Link receive hua! **{ch_info}** ke liye video download aur"
-                " YouTube par upload kiya ja raha hai...",
-                parse_mode="Markdown",
-            )
-            try:
-                vid_id, uploaded_title = await asyncio.to_thread(
-                    download_and_upload_link_to_youtube,
-                    text_content,
-                    user.id,
-                    ch_info,
-                )
-                await status_msg.edit_text(
-                    f"✅ **Video Uploaded to YouTube!**\n\n📺 Channel:"
-                    f" **{ch_info}**\n🎬 Title: `{uploaded_title}`\n🔗 Video"
-                    f" ID: `{vid_id}`",
-                    parse_mode="Markdown",
-                )
-            except Exception as e:
-                await status_msg.edit_text(
-                    f"❌ Upload Failed: `{e}`", parse_mode="Markdown"
-                )
-            return
-            
     # 3. User applying coupon
     if context.user_data.get("waiting_for_coupon"):
         context.user_data["waiting_for_coupon"] = False
@@ -1162,7 +1153,7 @@ async def handle_text_messages(
             credentials = flow.credentials
 
             token_file_path = f"token_{user.id}.json"
-            with open(token_file_path, "w") as token:
+            with open(token_file_path, "w", encoding="utf-8") as token:
                 token.write(credentials.to_json())
 
             channel_title = f"YouTube Channel ({user.first_name})"
@@ -1269,10 +1260,11 @@ async def handle_text_messages(
                     else 30
                 )
                 plan_name = plan_key.replace("_", " ").title()
-                buy_d = datetime.now().strftime("%Y-%m-%d")
-                exp_d = (
-                    datetime.now() + timedelta(days=duration_days)
-                ).strftime("%Y-%m-%d")
+                now_ist = datetime.now(IST)
+                buy_d = now_ist.strftime("%Y-%m-%d")
+                exp_d = (now_ist + timedelta(days=duration_days)).strftime(
+                    "%Y-%m-%d"
+                )
 
                 client.execute(
                     """
@@ -1323,6 +1315,49 @@ async def handle_text_messages(
             " subscription activate ho jayegi!"
         )
         return
+
+    # 10. Auto Post (Send Link) when user sends a URL
+    if text_content and re.match(r"^https?://", text_content, re.IGNORECASE):
+        client = get_db()
+        try:
+            res_ch = client.execute(
+                """
+                SELECT id, channel_info, platform
+                FROM connected_channels
+                WHERE user_id = ? AND platform = 'YouTube' AND active_mode = 'link'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user.id,),
+            )
+            link_channels = extract_rows(res_ch)
+        finally:
+            client.close()
+
+        if link_channels:
+            _, ch_info, _ = link_channels[0]
+            status_msg = await update.message.reply_text(
+                f"⏳ Link receive hua! **{ch_info}** ke liye video download aur"
+                " YouTube par upload kiya ja raha hai...",
+                parse_mode="Markdown",
+            )
+            try:
+                vid_id, uploaded_title = await asyncio.to_thread(
+                    download_and_upload_link_to_youtube,
+                    text_content,
+                    user.id,
+                    ch_info,
+                )
+                await status_msg.edit_text(
+                    f"✅ **Video Uploaded to YouTube!**\n\n📺 Channel:"
+                    f" **{ch_info}**\n🎬 Title: `{uploaded_title}`\n🔗 Video"
+                    f" ID: `{vid_id}`",
+                    parse_mode="Markdown",
+                )
+            except Exception as e:
+                await status_msg.edit_text(
+                    f"❌ Upload Failed: `{e}`", parse_mode="Markdown"
+                )
+            return
 
 
 async def channels_callback(
@@ -1734,7 +1769,8 @@ async def handle_mode_niche_pick(
             await show_specific_channel_modes(update, context, ch_id)
     finally:
         client.close()
-        
+
+
 async def open_bot_bundle_menu(
     update: Update, context: ContextTypes.DEFAULT_TYPE, ch_id: int
 ):
@@ -1760,40 +1796,36 @@ async def open_bot_bundle_menu(
             (ch_id, user_id),
         )
         ch_rows = extract_rows(res_ch)
-    finally:
-        client.close()
 
-    current_bundle = ch_rows[0][0] if ch_rows else "none"
-    current_mode = ch_rows[0][1] if ch_rows else "none"
+        current_bundle = ch_rows[0][0] if ch_rows else "none"
+        current_mode = ch_rows[0][1] if ch_rows else "none"
 
-    active_folder_id = None
-    if current_bundle and str(current_bundle).startswith("botfolder:"):
-        try:
-            active_folder_id = int(str(current_bundle).split(":", 1)[1])
-        except Exception:
-            active_folder_id = None
+        active_folder_id = None
+        if current_bundle and str(current_bundle).startswith("botfolder:"):
+            try:
+                active_folder_id = int(str(current_bundle).split(":", 1)[1])
+            except Exception:
+                active_folder_id = None
 
-    is_running = current_mode == "bundle" and active_folder_id is not None
+        is_running = current_mode == "bundle" and active_folder_id is not None
 
-    text = (
-        "📁 **Bot Bundle Folders:**\n\n"
-        f"📡 **Status:** `{'🟢 RUNNING (Schedule Active)' if is_running else '🔴 STOPPED'}`\n\n"
-        "Folder banayein, ek saath saari videos/links daalein, aur **Start Now** dabayein:\n\n"
-    )
+        text = (
+            "📁 **Bot Bundle Folders:**\n\n"
+            f"📡 **Status:** `{'🟢 RUNNING (Schedule Active)' if is_running else '🔴 STOPPED'}`\n\n"
+            "Folder banayein, ek saath saari videos/links daalein, aur **Start Now** dabayein:\n\n"
+        )
 
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "➕ Create Folder", callback_data=f"bf_create_{ch_id}"
-            ),
-            InlineKeyboardButton(
-                "⏹️ Stop Now", callback_data=f"bf_stop_{ch_id}"
-            ),
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "➕ Create Folder", callback_data=f"bf_create_{ch_id}"
+                ),
+                InlineKeyboardButton(
+                    "⏹️ Stop Now", callback_data=f"bf_stop_{ch_id}"
+                ),
+            ]
         ]
-    ]
 
-    client = get_db()
-    try:
         for f_id, f_name in folders:
             res_cnt = client.execute(
                 """
@@ -2093,6 +2125,7 @@ async def bot_folder_callbacks(
             parse_mode="Markdown",
         )
         await open_bot_bundle_menu(update, context, ch_id)
+
 
 async def channel_schedule_menu(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -2648,7 +2681,10 @@ async def set_qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     qr_file_id = None
     if update.message.photo:
         qr_file_id = update.message.photo[-1].file_id
-    elif update.message.reply_to_message and update.message.reply_to_message.photo:
+    elif (
+        update.message.reply_to_message
+        and update.message.reply_to_message.photo
+    ):
         qr_file_id = update.message.reply_to_message.photo[-1].file_id
 
     save_payment_config(plan_key, upi_id, qr_file_id)
@@ -2657,6 +2693,7 @@ async def set_qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         " aur QR code save ho gaya hai!",
         parse_mode="HTML",
     )
+
 
 async def clip_shorts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -2708,9 +2745,11 @@ async def clip_shorts_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             parse_mode="Markdown",
         )
     except Exception as e:
-        await status_msg.edit_text(f"❌ Clip Upload Failed: `{e}`", parse_mode="Markdown")
-        
-    
+        await status_msg.edit_text(
+            f"❌ Clip Upload Failed: `{e}`", parse_mode="Markdown"
+        )
+
+
 async def handle_approval_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -2726,8 +2765,9 @@ async def handle_approval_callback(
 
     if action == "approve":
         plan_name = parts[2].upper() if len(parts) > 2 else "Premium Plan"
-        buy_d = datetime.now().strftime("%Y-%m-%d")
-        exp_d = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
+        now_ist = datetime.now(IST)
+        buy_d = now_ist.strftime("%Y-%m-%d")
+        exp_d = (now_ist + timedelta(days=30)).strftime("%Y-%m-%d")
 
         client = get_db()
         try:
@@ -2801,11 +2841,9 @@ async def handle_approval_callback(
 # ---------------------------------------------------------
 # 🎬 VIDEO GENERATION & SCHEDULER
 # ---------------------------------------------------------
-
-def create_shorts_clip_35s(input_path: str, output_path: str, start_sec: int = 10, duration_sec: int = 35):
-    import shutil
-    import subprocess
-
+def create_shorts_clip_35s(
+    input_path: str, output_path: str, start_sec: int = 10, duration_sec: int = 35
+):
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is not installed in this environment.")
 
@@ -2826,9 +2864,19 @@ def create_shorts_clip_35s(input_path: str, output_path: str, start_sec: int = 1
     except Exception:
         total_dur = 0.0
 
-    safe_start = start_sec if (total_dur <= 0 or total_dur > start_sec + 15) else 0
-    clip_len = min(duration_sec, max(10, int(total_dur - safe_start))) if total_dur > 0 else duration_sec
-    clip_len = max(30, min(40, clip_len)) if (total_dur == 0 or total_dur >= 30) else max(1, int(total_dur))
+    safe_start = (
+        start_sec if (total_dur <= 0 or total_dur > start_sec + 15) else 0
+    )
+    clip_len = (
+        min(duration_sec, max(10, int(total_dur - safe_start)))
+        if total_dur > 0
+        else duration_sec
+    )
+    clip_len = (
+        max(30, min(40, clip_len))
+        if (total_dur == 0 or total_dur >= 30)
+        else max(1, int(total_dur))
+    )
 
     cmd = [
         "ffmpeg",
@@ -2857,16 +2905,41 @@ def create_shorts_clip_35s(input_path: str, output_path: str, start_sec: int = 1
     if proc.returncode != 0 or not os.path.exists(output_path):
         raise RuntimeError(f"ffmpeg clip failed: {proc.stderr[-300:]}")
     return output_path, clip_len
-        
-def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: str):
-    import shutil
-    import yt_dlp
 
+
+def _get_media_duration_sec(file_path: str) -> float:
+    if not shutil.which("ffprobe") or not os.path.exists(file_path):
+        return 0.0
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                file_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return float((res.stdout or "0").strip())
+    except Exception:
+        return 0.0
+
+
+def download_and_upload_link_to_youtube(
+    url: str, user_id: int, channel_name: str
+):
     os.makedirs("downloads", exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     out_tmpl = f"downloads/link_video_{user_id}_{timestamp}.%(ext)s"
 
     has_ffmpeg = shutil.which("ffmpeg") is not None
+    cookie_path = _prepare_ytdlp_cookiefile()
 
     if has_ffmpeg:
         ydl_opts = {
@@ -2877,13 +2950,15 @@ def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: st
             "quiet": True,
         }
     else:
-        # Agar ffmpeg nahi hai to merge ke bajay direct combined audio+video format lo
         ydl_opts = {
             "format": "best[ext=mp4]/best",
             "outtmpl": out_tmpl,
             "noplaylist": True,
             "quiet": True,
-        }      
+        }
+
+    if cookie_path:
+        ydl_opts["cookiefile"] = cookie_path
 
     downloaded_file = None
     video_title = f"Auto Post - {channel_name}"
@@ -2896,8 +2971,10 @@ def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: st
                 video_title = f"{raw_title[:80]} #shorts"
                 downloaded_file = ydl.prepare_filename(info)
 
-        if not downloaded_file or not os.path.exists(downloaded_file):
-            # Fallback if extension differed
+        merged_mp4 = f"downloads/link_video_{user_id}_{timestamp}.mp4"
+        if has_ffmpeg and os.path.exists(merged_mp4):
+            downloaded_file = merged_mp4
+        elif not downloaded_file or not os.path.exists(downloaded_file):
             for fname in os.listdir("downloads"):
                 if fname.startswith(f"link_video_{user_id}_{timestamp}"):
                     downloaded_file = os.path.join("downloads", fname)
@@ -2938,22 +3015,24 @@ def download_and_upload_link_to_youtube(url: str, user_id: int, channel_name: st
 
         return response.get("id"), video_title
     finally:
+        _cleanup_cookiefile(cookie_path)
         if downloaded_file and os.path.exists(downloaded_file):
             try:
                 os.remove(downloaded_file)
             except Exception:
                 pass
 
-def download_clip_and_upload_shorts(url: str, user_id: int, channel_name: str, clip_sec: int = 35):
-    import shutil
-    import yt_dlp
 
+def download_clip_and_upload_shorts(
+    url: str, user_id: int, channel_name: str, clip_sec: int = 35
+):
     os.makedirs("downloads", exist_ok=True)
     timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     raw_tmpl = f"downloads/raw_clip_{user_id}_{timestamp}.%(ext)s"
     clipped_file = f"downloads/shorts_35s_{user_id}_{timestamp}.mp4"
     downloaded_file = None
     video_title = f"Shorts Clip - {channel_name}"
+    cookie_path = _prepare_ytdlp_cookiefile()
 
     try:
         ydl_opts = {
@@ -2962,6 +3041,9 @@ def download_clip_and_upload_shorts(url: str, user_id: int, channel_name: str, c
             "noplaylist": True,
             "quiet": True,
         }
+        if cookie_path:
+            ydl_opts["cookiefile"] = cookie_path
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if info:
@@ -3020,19 +3102,23 @@ def download_clip_and_upload_shorts(url: str, user_id: int, channel_name: str, c
 
         return response.get("id"), video_title, actual_len
     finally:
+        _cleanup_cookiefile(cookie_path)
         for path in (downloaded_file, clipped_file):
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
                 except Exception:
                     pass
-                    
-async def generate_and_upload_ai_video(bot, user_id: int, channel_name: str, niche: str):
+
+
+async def generate_and_upload_ai_video(
+    bot, user_id: int, channel_name: str, niche: str
+):
     if not check_user_subscription_active(user_id):
         return
 
     os.makedirs("downloads", exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     video_filename = f"downloads/kling_ai_reel_{user_id}_{timestamp}.mp4"
     audio_filename = f"downloads/kling_audio_{user_id}_{timestamp}.mp3"
 
@@ -3172,7 +3258,8 @@ async def generate_and_upload_ai_video(bot, user_id: int, channel_name: str, nic
                     os.remove(f)
                 except Exception:
                     pass
-                    
+
+
 async def generate_and_upload_bundle_video(
     bot, user_id: int, channel_id: int, channel_name: str, bundle_url: str
 ):
@@ -3181,13 +3268,12 @@ async def generate_and_upload_bundle_video(
     if not bundle_url or bundle_url == "none":
         return
 
-    import shutil
     import urllib.request
-    import yt_dlp
 
     os.makedirs("downloads", exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
     out_tmpl = f"downloads/bundle_{user_id}_{timestamp}.%(ext)s"
+    clipped_bundle_file = f"downloads/bundle_clip35_{user_id}_{timestamp}.mp4"
     downloaded_file = None
 
     def extract_gdrive_folder_candidates(folder_url: str):
@@ -3228,6 +3314,7 @@ async def generate_and_upload_bundle_video(
 
     def _download_with_ytdlp(target_url: str):
         has_ffmpeg = shutil.which("ffmpeg") is not None
+        c_path = _prepare_ytdlp_cookiefile()
         ydl_opts = (
             {
                 "format": (
@@ -3246,19 +3333,25 @@ async def generate_and_upload_bundle_video(
                 "quiet": True,
             }
         )
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            dl_info = ydl.extract_info(target_url, download=True)
-            prepared = ydl.prepare_filename(dl_info) if dl_info else None
+        if c_path:
+            ydl_opts["cookiefile"] = c_path
 
-        merged_mp4 = f"downloads/bundle_{user_id}_{timestamp}.mp4"
-        if has_ffmpeg and os.path.exists(merged_mp4):
-            return merged_mp4
-        if prepared and os.path.exists(prepared):
-            return prepared
-        for fname in os.listdir("downloads"):
-            if fname.startswith(f"bundle_{user_id}_{timestamp}"):
-                return os.path.join("downloads", fname)
-        return None
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                dl_info = ydl.extract_info(target_url, download=True)
+                prepared = ydl.prepare_filename(dl_info) if dl_info else None
+
+            merged_mp4 = f"downloads/bundle_{user_id}_{timestamp}.mp4"
+            if has_ffmpeg and os.path.exists(merged_mp4):
+                return merged_mp4
+            if prepared and os.path.exists(prepared):
+                return prepared
+            for fname in os.listdir("downloads"):
+                if fname.startswith(f"bundle_{user_id}_{timestamp}"):
+                    return os.path.join("downloads", fname)
+            return None
+        finally:
+            _cleanup_cookiefile(c_path)
 
     def _upload_to_youtube(file_path: str, title: str, description: str):
         token_file = f"token_{user_id}.json"
@@ -3352,9 +3445,23 @@ async def generate_and_upload_bundle_video(
                     "Bot folder video file could not be prepared."
                 )
 
+            upload_target = downloaded_file
+            dur_sec = await asyncio.to_thread(
+                _get_media_duration_sec, downloaded_file
+            )
+            if dur_sec > 40 and shutil.which("ffmpeg"):
+                await asyncio.to_thread(
+                    create_shorts_clip_35s,
+                    downloaded_file,
+                    clipped_bundle_file,
+                    10,
+                    35,
+                )
+                upload_target = clipped_bundle_file
+
             vid_id = await asyncio.to_thread(
                 _upload_to_youtube,
-                downloaded_file,
+                upload_target,
                 video_title,
                 "Uploaded from Bot Bundle Folder via Blinkeyes Automation\n\n#shorts",
             )
@@ -3367,7 +3474,7 @@ async def generate_and_upload_bundle_video(
                     SET status = 'uploaded', uploaded_at = ?
                     WHERE id = ?
                     """,
-                    (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), item_id),
+                    (datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), item_id),
                 )
             finally:
                 client.close()
@@ -3396,13 +3503,19 @@ async def generate_and_upload_bundle_video(
                 )
 
         if not candidates:
-            flat_opts = {
-                "extract_flat": True,
-                "quiet": True,
-                "noplaylist": False,
-            }
-            with yt_dlp.YoutubeDL(flat_opts) as ydl:
-                info = ydl.extract_info(bundle_url, download=False)
+            c_path = _prepare_ytdlp_cookiefile()
+            try:
+                flat_opts = {
+                    "extract_flat": True,
+                    "quiet": True,
+                    "noplaylist": False,
+                }
+                if c_path:
+                    flat_opts["cookiefile"] = c_path
+                with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                    info = ydl.extract_info(bundle_url, download=False)
+            finally:
+                _cleanup_cookiefile(c_path)
 
             if info and isinstance(info, dict) and info.get("entries"):
                 for entry in info["entries"]:
@@ -3496,7 +3609,7 @@ async def generate_and_upload_bundle_video(
                     user_id,
                     channel_id,
                     target_url,
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
         finally:
@@ -3522,12 +3635,14 @@ async def generate_and_upload_bundle_video(
         except Exception:
             pass
     finally:
-        if downloaded_file and os.path.exists(downloaded_file):
-            try:
-                os.remove(downloaded_file)
-            except Exception:
-                pass
-                     
+        for path in (downloaded_file, clipped_bundle_file):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
 async def check_and_run_schedules(bot):
     current_time = datetime.now(IST).strftime("%H:%M")
     client = get_db()
@@ -3540,12 +3655,9 @@ async def check_and_run_schedules(bot):
         for sched in schedules:
             user_id = sched[0]
             active_slots = [
-                sched[1],
-                sched[2],
-                sched[3],
-                sched[4],
-                sched[5],
-                sched[6],
+                str(s).strip()
+                for s in (sched[1], sched[2], sched[3], sched[4], sched[5], sched[6])
+                if s and str(s).strip() not in ("", "None")
             ]
 
             if current_time in active_slots:
@@ -3579,7 +3691,8 @@ async def background_scheduler_loop(bot):
         except Exception as e:
             logging.error(f"Scheduler Loop Error: {e}")
         await asyncio.sleep(60)
-        
+
+
 # ---------------------------------------------------------
 # 🌐 FLASK HEALTH & PAYMENT WEBHOOK SERVER
 # ---------------------------------------------------------
@@ -3634,7 +3747,7 @@ def payment_webhook():
                 (
                     utr_number,
                     notif_text,
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
         finally:
@@ -3667,7 +3780,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("setqr", set_qr_command))
     app.add_handler(CommandHandler("clip", clip_shorts_command))
-    
+
     app.add_handler(CallbackQueryHandler(start, pattern="^back_home$"))
     app.add_handler(
         CallbackQueryHandler(profile_callback, pattern="^menu_profile$")
@@ -3768,7 +3881,7 @@ def main():
     )
     app.add_handler(
         CallbackQueryHandler(bot_folder_callbacks, pattern="^bf_")
-    )    
+    )
     app.add_handler(
         CallbackQueryHandler(start_youtube_auth, pattern="^auth_youtube$")
     )
